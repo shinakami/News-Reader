@@ -4099,7 +4099,7 @@ class StockDynamicApp:
                     market, rows = payload
                     panel = self.vix_panels[market]
                     if rows:
-                        panel.history = rows
+                        panel.history = sorted(dict([*panel.history, *rows]).items())[-61:]
                     self.vix_history_due[market] = time.monotonic() + (1800 if len(rows) >= 60 else 120)
                     panel.redraw()
                     continue
@@ -4107,6 +4107,10 @@ class StockDynamicApp:
                     payload, points = payload
                     match = re.search(r"([\d.]+) 點｜收盤(?:資料)? (\d{4}-\d\d-\d\d)", payload)
                     close = (datetime.fromisoformat(match[2]).date(), float(match[1])) if match else None
+                    if kind == "tw_vix" and close:
+                        panel = self.vix_panels["taiwan"]
+                        if panel.day and close[0] < panel.day:
+                            payload, close = "", None
                     self.vix_panels["taiwan" if kind == "tw_vix" else "us"].update(points, close)
                 if kind == "tw_vix":
                     self.tw_vix_next = time.monotonic() + (15 if "盤中" in payload else 60)

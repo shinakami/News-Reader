@@ -23,9 +23,16 @@ def daily_history(market, today, read):
             try:
                 raw = read(url)
             except HTTPError as exc:
-                if exc.code != 404 or month.month != today.month:
+                if exc.code in (403, 404) and month == today:
+                    raw = b""  # The current month's file may not be available yet.
+                elif values:
+                    break  # Keep the contiguous history already downloaded.
+                else:
                     raise
-                raw = b""
+            except OSError:
+                if values:
+                    break
+                raise
             for day, price in re.findall(rb"(?m)^([0-9]{8})[ \t]+[0-9]{8}[ \t]+([0-9.]+)[ \t]+[0-9.]+", raw):
                 values[datetime.strptime(day.decode(), "%Y%m%d").date()] = float(price)
             if len(values) >= 61:
@@ -67,7 +74,7 @@ class VixPanel:
                 self.points[t] = v
         if close:
             self.day, self.price = close
-        elif self.points:
+        elif points and self.points:
             t = max(self.points)
             self.day, self.price = t.date(), self.points[t]
         self.redraw()
@@ -86,6 +93,7 @@ class VixPanel:
             self.window.lift()
             return
         self.window = w = tk.Toplevel(self.mini)
+        self.mode.set("近 60 日收盤" if not self.points and self.history else "今日盤中")
         w.title(self.name + "｜波動率走勢")
         fit_window(w, (660, 350), (420, 260))
         bar = ttk.Frame(w, padding=8)
@@ -145,7 +153,8 @@ class VixPanel:
             return
         cuts = thresholds(self.history, self.day or self.today()) if detail else ()
         if detail:
-            label(10,12,self.mode.get() + "｜" + self.status.get())
+            title = f"最近 {len(rows)} 個交易日收盤" if daily else self.mode.get()
+            label(10,12,title + "｜" + self.status.get())
             label(10,34,("平靜 < %.2f ≤ 常態 < %.2f ≤ 警戒 < %.2f ≤ 高度緊張" % cuts) if cuts else "歷史樣本不足 60 日")
         times = list(range(len(rows))) if daily else [t.timestamp() for t,v in rows]
         vals = [v for _,v in rows]
@@ -159,6 +168,9 @@ class VixPanel:
                 canvas.create_line(left,y(c),right,y(c),fill=color,dash=(2,4))
                 label(left-4,y(c),f"{c:.2f}","e")
         prev = None
+        if not daily and len(rows) == 1:
+            label((left + right) / 2, (top + bottom) / 2,
+                  "已取得首筆盤中觀測，等待下一筆", "center")
         for index,(t,v) in enumerate(zip(times,vals)):
             x = left+(t-times[0])/max(1,times[-1]-times[0])*(right-left)
             p = (x,y(v))
