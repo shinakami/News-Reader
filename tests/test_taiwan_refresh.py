@@ -1,16 +1,42 @@
 import sys
 import unittest
 from threading import Event
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from news_reader.stock_dynamic import StockDynamicApp, fetch_all_etf_quotes
+from news_reader.stock_dynamic import (
+    StockDynamicApp, fetch_all_etf_quotes, fetch_etf_profile_map, row_from_openapi,
+)
 from news_reader.stock_monitor import YAHOO_INDICES, fetch_market_data
 
 
 class TaiwanRefreshTests(unittest.TestCase):
+    def test_profile_endpoint_fallback(self):
+        row = {"stockNo": "0050", "totalAv": "25,828"}
+        with patch("news_reader.stock_dynamic.fetch_json", side_effect=[
+                OSError("502"), {"status": "success", "data": [row]}]):
+            self.assertEqual(fetch_etf_profile_map(5, True), {"0050": row})
+
+    def test_size_and_quotes_refresh_independently_before_ranking(self):
+        app = Mock()
+        app.tw_pending, app.tw_errors = {"ETF"}, {}
+        base = row_from_openapi({"Code": "0050", "ClosingPrice": "15", "Date": "20261125"})
+        old = replace(base, source="TWSE MIS", market_time="20261126 09:00:00", market_value=100)
+        second = replace(base, code="0056", market_value=200)
+        app.etf_rows = {r.code: r for r in (old, second)}
+        StockDynamicApp.apply_tw_section(app, "ETF", [
+            replace(second, price=20, market_value=None),
+            replace(base, market_value=300),
+            replace(base, code="00999", trade_value=999999),
+        ], None)
+        rows, = app.update_etfs.call_args.args
+        self.assertEqual([(r.code, r.market_value) for r in rows],
+                         [("0050", 300), ("0056", 200), ("00999", None)])
+        self.assertEqual((rows[0].market_time, rows[1].price), (old.market_time, 20))
+
     def test_etf_quotes_appear_before_profile_completes(self):
         received_live = Event()
         previews = []

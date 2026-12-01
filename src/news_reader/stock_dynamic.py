@@ -18,7 +18,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time as clock_time, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -130,7 +130,10 @@ DEFAULT_TAIWAN_STOCKS = {
 TAIFEX_HISTORY_URL = "https://www.taifex.com.tw/cht/3/futDataDown"
 
 ETF_LIST_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
-ETF_PRODUCTS_URL = "https://www.twse.com.tw/zh/ETFortune/ajaxProductsResult"
+ETF_PRODUCTS_URLS = (
+    "https://wwwc.twse.com.tw/zh/ETFortune/ajaxProductsResult",
+    "https://www.twse.com.tw/zh/ETFortune/ajaxProductsResult",
+)
 INSTITUTION_TRADES_URL = "https://www.twse.com.tw/fund/BFI82U?response=json"
 TWSE_BREADTH_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?response=json&type=MS"
 TPEX_BREADTH_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainborad_highlight"
@@ -1486,36 +1489,30 @@ def fetch_etf_list(timeout: int, verify_ssl: bool) -> list[dict[str, str]]:
     ]
 
 
-def parse_float_text(value: str | None) -> float | None:
-    if not value:
-        return None
+def parse_float_text(value: str | float | None) -> float | None:
     try:
-        return float(value.replace(",", ""))
+        number = float(str(value).replace(",", ""))
+        return number if math.isfinite(number) else None
     except ValueError:
         return None
 
 
 def fetch_etf_profile_map(timeout: int, verify_ssl: bool) -> dict[str, dict[str, str]]:
-    body = urllib.parse.urlencode({}).encode()
-    request = urllib.request.Request(
-        ETF_PRODUCTS_URL,
-        data=body,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "https://www.twse.com.tw/zh/ETFortune/products",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-        },
-    )
-    with urllib.request.urlopen(
-        request,
-        timeout=timeout,
-        context=make_context(verify_ssl),
-    ) as response:
-        payload = json.loads(response.read().decode("utf-8-sig"))
-    if payload.get("status") != "success":
-        return {}
-    return {row.get("stockNo", ""): row for row in payload.get("data", [])}
+    for url in ETF_PRODUCTS_URLS:
+        try:
+            payload = fetch_json(url, timeout, verify_ssl)
+        except (OSError, HTTPException, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("status") == "success":
+            profiles = {r["stockNo"]: r for r in payload.get("data") or []
+                        if isinstance(r, dict) and r.get("stockNo")}
+            if any(parse_float_text(r.get("totalAv")) is not None for r in profiles.values()):
+                return profiles
+    return {}
+
+
+def etf_size_order(row: EtfMarketRow):
+    return (row.market_value is None, -(row.market_value or 0), row.code)
 
 
 def enrich_etf_row(row: EtfMarketRow, profile: dict[str, str] | None) -> EtfMarketRow:
@@ -1651,15 +1648,7 @@ def fetch_all_etf_quotes(timeout: int, retries: int, verify_ssl: bool, on_rows=N
         enrich_etf_row(quotes.get(code, fallback[code]), profiles.get(code))
         for code in codes
     ]
-    return sorted(
-        rows,
-        key=lambda row: (
-            row.market_value is not None,
-            row.market_value or 0,
-            row.trade_value or 0,
-        ),
-        reverse=True,
-    )
+    return sorted(rows, key=etf_size_order)
 
 
 def fetch_one_etf_quote(code: str, timeout: int, retries: int, verify_ssl: bool) -> EtfMarketRow:
@@ -2035,7 +2024,7 @@ class StockDynamicApp:
         headings = {
             "code": "代號",
             "name": "名稱",
-            "market_value": "資產規模(億)",
+            "market_value": "資產規模(億元)",
             "price": "現價",
             "change": "漲跌",
             "percent": "%",
@@ -3866,13 +3855,19 @@ class StockDynamicApp:
                 if row.price is None or (old and old.source == "TWSE MIS" and row.source == "TWSE OpenAPI"
                                          and roc_date_to_iso(row.market_time) <= old.market_time[:8]):
                     partial = True
-                    continue
+                    if old:
+                        rows[row.code] = replace(old, market_value=row.market_value
+                                                 if row.market_value is not None else old.market_value)
+                        continue
+                if row.market_value is None:
+                    partial = True
+                    if old:
+                        row = replace(row, market_value=old.market_value)
                 rows[row.code] = row
                 seen.add(row.code)
             partial |= not seen or bool(rows.keys() - seen)
-            if seen:
-                order = dict.fromkeys([row.code for row in data] + list(rows))
-                self.update_etfs([rows[code] for code in order if code in rows])
+            if rows:
+                self.update_etfs(sorted(rows.values(), key=etf_size_order))
         elif error is None and section == "K 線":
             key, histories = data
             partial = not all(histories.values())
@@ -4328,7 +4323,7 @@ class StockDynamicApp:
                 values=(
                     etf.code,
                     etf.name,
-                    fmt_number(etf.market_value, 0),
+                    fmt_number(etf.market_value),
                     fmt_number(etf.price),
                     fmt_signed(etf.change),
                     format_percent_with_limit(etf.change_percent, etf.limit_status),
@@ -5824,6 +5819,9 @@ class EtfDetailWindow:
         desired_mode: str | None = None,
     ) -> None:
         theme = self.theme_getter()
+        if quote.market_value is None:
+            quote = replace(quote, market_value=getattr(self, "last_market_value", None))
+        self.last_market_value = quote.market_value
         self.previous_close = quote.previous_close
         if candles is not None:
             self.candles = candles[-self.history_limit:]
@@ -5847,7 +5845,7 @@ class EtfDetailWindow:
         self.detail_text.set(
             "｜".join(
                 [
-                    f"資產規模 {fmt_number(quote.market_value, 0)} 億",
+                    f"資產規模 {fmt_number(quote.market_value)} 億元",
                     f"開盤 {fmt_number(quote.open_price)}",
                     f"最高 {fmt_number(quote.high)}",
                     f"最低 {fmt_number(quote.low)}",
