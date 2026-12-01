@@ -1182,6 +1182,7 @@ class InstitutionTrade:
 class InstitutionSnapshot:
     market_date: str
     rows: list[InstitutionTrade]
+    source: str = "TWSE"
 
 
 @dataclass(frozen=True)
@@ -1311,6 +1312,36 @@ def advance_share(up: int, flat: int, down: int) -> str:
 
 
 def fetch_institution_trades(timeout: int, verify_ssl: bool) -> InstitutionSnapshot:
+    try:
+        return fetch_twse_institutions(timeout, verify_ssl)
+    except (RuntimeError, OSError, HTTPException, ValueError):
+        pass
+    start = datetime.now(timezone(timedelta(hours=8))).date() - timedelta(days=14)
+    url = ("https://api.finmindtrade.com/api/v4/data?"
+           f"dataset=TaiwanStockTotalInstitutionalInvestors&start_date={start}")
+    payload = fetch_json(url, timeout, verify_ssl)
+    if not isinstance(payload, dict) or payload.get("status") != 200:
+        raise RuntimeError("證交所與 FinMind 均未提供法人日報")
+    days = defaultdict(dict)
+    for row in payload.get("data") or []:
+        stamp = row.get("date", "")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+            days[stamp][row.get("name")] = row
+    groups = (("外資及陸資", ("Foreign_Investor",)), ("投信", ("Investment_Trust",)),
+              ("自營商", ("Dealer_self", "Dealer_Hedging")))
+    for stamp in sorted(days, reverse=True):
+        trades = []
+        try:
+            for name, keys in groups:
+                buy, sell = (sum(int(days[stamp][k][field]) for k in keys) for field in ("buy", "sell"))
+                trades.append(InstitutionTrade(name, buy, sell, buy - sell))
+        except (KeyError, TypeError, ValueError):
+            continue
+        return InstitutionSnapshot(stamp.replace("-", ""), trades, "FinMind")
+    raise RuntimeError("找不到完整的法人收盤資料")
+
+
+def fetch_twse_institutions(timeout: int, verify_ssl: bool) -> InstitutionSnapshot:
     payload = fetch_json(INSTITUTION_TRADES_URL, timeout, verify_ssl)
     if not isinstance(payload, dict):
         raise RuntimeError("TWSE 三大法人資料格式錯誤")
@@ -1323,7 +1354,11 @@ def fetch_institution_trades(timeout: int, verify_ssl: bool) -> InstitutionSnaps
         for row in payload.get("data", [])
         if len(row) >= 4
     }
-    foreign = raw_rows.get("外資及陸資(不含外資自營商)", (0, 0, 0))
+    if not payload.get("date") or not {
+        "外資及陸資(不含外資自營商)", "投信", "自營商(自行買賣)", "自營商(避險)"
+    }.issubset(raw_rows):
+        raise RuntimeError("證交所法人日報不完整")
+    foreign = raw_rows["外資及陸資(不含外資自營商)"]
     trust = raw_rows.get("投信", (0, 0, 0))
     dealer_parts = [
         raw_rows.get("自營商(自行買賣)", (0, 0, 0)),
@@ -1497,6 +1532,23 @@ def parse_float_text(value: str | float | None) -> float | None:
         return None
 
 
+def yahoo_etf_sizes(page: str) -> dict[str, dict[str, str]]:
+    marker = re.search(r'"main-0-EtfRanking"\s*:\s*\{', page)
+    if not marker:
+        return {}
+    # Yahoo embeds a JavaScript object; missing performance metrics may be
+    # literal undefined rather than JSON null. Only normalize unquoted values.
+    fragment = re.sub(r'(:\s*)undefined(?=\s*[,}])', r'\1null', page[marker.end() - 1:])
+    table, _ = json.JSONDecoder().raw_decode(fragment)
+    profiles = {}
+    for row in table.get("list") or []:
+        code, _, market = str(row.get("symbol", "")).partition(".")
+        size = parse_float_text(row.get("totalAssets"))
+        if market == "TW" and ETF_CODE_PATTERN.fullmatch(code) and size is not None and size >= 0:
+            profiles[code] = {"totalAv": str(size)}
+    return profiles
+
+
 def fetch_etf_profile_map(timeout: int, verify_ssl: bool) -> dict[str, dict[str, str]]:
     for url in ETF_PRODUCTS_URLS:
         try:
@@ -1508,7 +1560,13 @@ def fetch_etf_profile_map(timeout: int, verify_ssl: bool) -> dict[str, dict[str,
                         if isinstance(r, dict) and r.get("stockNo")}
             if any(parse_float_text(r.get("totalAv")) is not None for r in profiles.values()):
                 return profiles
-    return {}
+    try:
+        request = urllib.request.Request("https://tw.stock.yahoo.com/tw-etf/total-assets",
+                                         headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=timeout, context=make_context(verify_ssl)) as response:
+            return yahoo_etf_sizes(response.read().decode("utf-8"))
+    except (OSError, HTTPException, ValueError):
+        return {}
 
 
 def etf_size_order(row: EtfMarketRow):
@@ -1615,7 +1673,7 @@ def chunked(values: list[str], size: int) -> list[list[str]]:
     return [values[index : index + size] for index in range(0, len(values), size)]
 
 
-def fetch_all_etf_quotes(timeout: int, retries: int, verify_ssl: bool, on_rows=None) -> list[EtfMarketRow]:
+def fetch_all_etf_quotes(timeout: int, retries: int, verify_ssl: bool, on_rows=None, on_ranked=None) -> list[EtfMarketRow]:
     def fetch_group(group):
         symbols = "|".join(f"tse_{code}.tw" for code in group)
         data = fetch_twse_json(symbols, timeout, verify_ssl, retries)
@@ -1628,21 +1686,27 @@ def fetch_all_etf_quotes(timeout: int, retries: int, verify_ssl: bool, on_rows=N
         fallback = {row["Code"]: row_from_openapi(row) for row in openapi_rows}
         codes = list(fallback)
         if on_rows:
-            on_rows(list(fallback.values()))
+            on_rows([fallback[code] for code in sorted(codes)])
         jobs = [pool.submit(fetch_group, group) for group in chunked(codes, ETF_BATCH_SIZE)]
         quotes = {}
-        for job in as_completed(jobs):
+        profiles = {}
+        for job in as_completed([profile_job, *jobs]):
+            if job is profile_job:
+                try:
+                    profiles = job.result()
+                except Exception:
+                    profiles = {}
+                if profiles and on_ranked:
+                    on_ranked(sorted((enrich_etf_row(quotes.get(c, fallback[c]), profiles.get(c))
+                                      for c in codes), key=etf_size_order))
+                continue
             try:
                 batch = job.result()
             except RuntimeError:
                 continue
             quotes.update(batch)
             if on_rows and batch:
-                on_rows(list(batch.values()))
-        try:
-            profiles = profile_job.result()
-        except Exception:
-            profiles = {}
+                on_rows([enrich_etf_row(row, profiles.get(row.code)) for row in batch.values()])
 
     rows = [
         enrich_etf_row(quotes.get(code, fallback[code]), profiles.get(code))
@@ -2001,9 +2065,10 @@ class StockDynamicApp:
             style="Card.TFrame",
             padding=16,
         )
+        self.etf_heading = tk.StringVar(value="台灣上市 ETF｜資產規模載入中")
         ttk.Label(
             self.etf_panel,
-            text="台灣上市 ETF",
+            textvariable=self.etf_heading,
             style="CardTitle.TLabel",
             font=("Microsoft JhengHei UI", 13, "bold"),
         ).pack(anchor="w")
@@ -3785,7 +3850,8 @@ class StockDynamicApp:
         }
         if self.include_etfs:
             preview = None if self.etf_rows else lambda rows: self.result_queue.put(("etf_preview", rows))
-            jobs["ETF"] = (fetch_all_etf_quotes, (self.timeout, self.retries, self.verify_ssl, preview))
+            ranked = (lambda rows: self.result_queue.put(("etf_ranked", rows))) if preview else None
+            jobs["ETF"] = (fetch_all_etf_quotes, (self.timeout, self.retries, self.verify_ssl, preview, ranked))
         mode = chart_mode_for_market_time(self.tw_api_time)
         key = (datetime.now().date(), mode)
         if self.tw_history_key != key or time.monotonic() - self.tw_history_updated >= 300:
@@ -4015,6 +4081,9 @@ class StockDynamicApp:
         try:
             while time.monotonic() < deadline:
                 kind, payload = self.result_queue.get_nowait()
+                if kind == "etf_ranked":
+                    self.update_etfs(payload)
+                    continue
                 if kind == "etf_preview":
                     for row in payload:
                         if row.price is not None:
@@ -4307,6 +4376,9 @@ class StockDynamicApp:
         )
 
     def update_etfs(self, etfs: list[EtfMarketRow] | None) -> None:
+        known = sum(row.market_value is not None for row in etfs or [])
+        self.etf_heading.set(f"台灣上市 ETF｜依規模遞減（{known}/{len(etfs)} 檔有資料）"
+                             if known else "台灣上市 ETF｜暫無資產規模，依代號排列")
         trim_quote_rows(self.etf_tree, (etf.code for etf in etfs or []))
         self.etf_rows.clear()
         if not etfs:
@@ -4881,9 +4953,11 @@ class MarketOverviewWindow:
         self.verify_ssl = verify_ssl
         self.refresh_interval = refresh_interval
         self.theme_getter = theme_getter
-        self.queue: queue.Queue[tuple[str, object]] = queue.Queue()
-        self.loading = False
+        self.queue: queue.Queue[tuple[str, object, Exception | None]] = queue.Queue()
         self.closed = False
+        self.pending_sections = set()
+        self.section_timers = {}
+        self.section_status = {}
         self.breadth: MarketBreadth | None = None
         self.institutions: InstitutionSnapshot | None = None
 
@@ -5232,37 +5306,66 @@ class MarketOverviewWindow:
 
     def close(self) -> None:
         self.closed = True
+        for timer in self.section_timers.values():
+            self.window.after_cancel(timer)
         self.window.destroy()
 
     def refresh(self) -> None:
-        if self.closed or self.loading:
-            return
-        self.loading = True
-        self.status_text.set("正在更新三大法人與市場漲跌家數...")
-        threading.Thread(target=self.fetch_worker, daemon=True).start()
+        for section in ("市場漲跌", "三大法人"):
+            self.refresh_section(section)
 
-    def fetch_worker(self) -> None:
+    def refresh_section(self, section):
+        if self.closed or section in self.pending_sections:
+            return
+        timer = self.section_timers.pop(section, None)
+        if timer is not None:
+            self.window.after_cancel(timer)
+        self.pending_sections.add(section)
+        self.set_section_status(section, "更新中")
+        threading.Thread(target=self.fetch_worker, args=(section,), daemon=True).start()
+
+    def set_section_status(self, section, message):
+        self.section_status[section] = message
+        self.status_text.set("｜".join(f"{k}：{v}" for k, v in self.section_status.items()))
+
+    def fetch_worker(self, section) -> None:
+        fetch = fetch_dashboard_breadth if section == "市場漲跌" else fetch_institution_trades
         try:
-            breadth = fetch_dashboard_breadth(self.timeout, self.verify_ssl)
-            try:
-                institutions = fetch_institution_trades(self.timeout, self.verify_ssl)
-            except (RuntimeError, OSError, ValueError, HTTPException):
-                institutions = None
-            self.queue.put(("data", (institutions, breadth)))
+            self.queue.put((section, fetch(self.timeout, self.verify_ssl), None))
         except Exception as exc:
-            self.queue.put(("error", exc))
+            self.queue.put((section, None, exc))
 
     def process_results(self) -> None:
         try:
             while True:
-                kind, payload = self.queue.get_nowait()
-                self.loading = False
-                if kind == "data":
-                    institutions, breadth = payload
-                    self.update_data(institutions, breadth)
+                section, payload, error = self.queue.get_nowait()
+                self.pending_sections.discard(section)
+                if error is not None:
+                    message = f"更新失敗：{error}"
+                    if section == "三大法人":
+                        previous = (f"保留 {self.format_date(self.institutions.market_date)} {self.institutions.source} 收盤資料"
+                                    if self.institutions else "暫無資料")
+                        self.institution_date_text.set(f"{previous}｜更新失敗，將自動重試")
+                        self.draw_institution_charts()
+                elif section == "市場漲跌" and self.breadth and any(
+                    (date, clock or "24") < (old_date, old_clock or "24")
+                    for date, clock, old_date, old_clock in (
+                        (payload.twse_date, payload.twse_clock, self.breadth.twse_date, self.breadth.twse_clock),
+                        (payload.tpex_date, payload.tpex_clock, self.breadth.tpex_date, self.breadth.tpex_clock),
+                    )
+                ):
+                    message = "來源較舊，保留上次資料"
+                elif section == "三大法人" and self.institutions and payload.market_date < self.institutions.market_date:
+                    message = "來源較舊，保留上次資料"
                 else:
-                    self.status_text.set(f"更新失敗：{payload}")
-                    self.window.after(self.refresh_interval * 1000, self.refresh)
+                    if section == "市場漲跌":
+                        self.update_breadth(payload)
+                    else:
+                        self.update_institutions(payload)
+                    message = f"已查詢 {datetime.now():%H:%M:%S}"
+                self.set_section_status(section, message)
+                self.section_timers[section] = self.window.after(
+                    self.refresh_interval * 1000, self.refresh_section, section)
         except queue.Empty:
             pass
         if not self.closed:
@@ -5272,18 +5375,9 @@ class MarketOverviewWindow:
     def format_date(value: str) -> str:
         return f"{value[:4]}-{value[4:6]}-{value[6:8]}" if len(value) == 8 else value or "--"
 
-    def update_data(
-        self,
-        institutions: InstitutionSnapshot | None,
-        breadth: MarketBreadth,
-    ) -> None:
-        self.status_text.set(
-            f"本機更新：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}｜每 {self.refresh_interval} 秒更新"
-        )
-        institution_note = "" if institutions else "｜法人更新失敗"
-        institutions = institutions or self.institutions or InstitutionSnapshot("", [])
+    def update_institutions(self, institutions: InstitutionSnapshot) -> None:
         self.institution_date_text.set(
-            f"收盤資料：{self.format_date(institutions.market_date)}｜單位：億元{institution_note}"
+            f"收盤資料：{self.format_date(institutions.market_date)}｜{institutions.source}｜單位：億元"
         )
         self.institutions = institutions
         for item in self.institution_tree.get_children():
@@ -5302,6 +5396,11 @@ class MarketOverviewWindow:
                 tags=(tag,),
             )
 
+        institution_net = sum(row.net_amount for row in institutions.rows) / 100_000_000
+        self.institution_net_text.set(fmt_signed(institution_net) if institutions.rows else "--")
+        self.draw_institution_charts()
+
+    def update_breadth(self, breadth: MarketBreadth) -> None:
         self.breadth = breadth
         self.twse_up_text.set(advance_share(breadth.twse_up, breadth.twse_flat, breadth.twse_down))
         self.tpex_up_text.set(advance_share(breadth.tpex_up, breadth.tpex_flat, breadth.tpex_down))
@@ -5315,8 +5414,6 @@ class MarketOverviewWindow:
             self.limit_down_text.set(
                 f"{breadth.twse_limit_down:,} / {breadth.tpex_limit_down:,}"
             )
-        institution_net = sum(row.net_amount for row in institutions.rows) / 100_000_000
-        self.institution_net_text.set(fmt_signed(institution_net) if institutions.rows else "--")
         twse_date = self.format_date(breadth.twse_date)
         tpex_date = self.format_date(breadth.tpex_date)
         if twse_date == tpex_date:
@@ -5324,8 +5421,7 @@ class MarketOverviewWindow:
                 "｜盤中採 Yahoo 漲跌統計，涵蓋標的可能與官方收盤家數不同" if breadth.twse_clock else ""))
         else:
             self.breadth_date_text.set(f"收盤資料｜上市：{twse_date}｜上櫃：{tpex_date}")
-        self.apply_theme()
-        self.window.after(self.refresh_interval * 1000, self.refresh)
+        self.draw_breadth_charts()
 
     @staticmethod
     def short_institution_name(value: str) -> str:
@@ -5505,7 +5601,7 @@ class MarketOverviewWindow:
         rows = self.institutions.rows if self.institutions else []
         if not rows:
             canvas.create_text(
-                width / 2, height / 2, text="正在載入法人資料...",
+                width / 2, height / 2, text=self.institution_date_text.get(),
                 fill=theme["muted"], font=("Microsoft JhengHei UI", 10),
             )
             return
@@ -5570,13 +5666,13 @@ class MarketOverviewWindow:
             font=("Microsoft JhengHei UI", 11, "bold"),
         )
         canvas.create_text(
-            width - 14, 16, text=f"合計 {fmt_signed(total_net)} 億",
+            width - 14, 16, text=f"合計 {fmt_signed(total_net)} 億" if rows else "合計 --",
             fill=theme["up"] if total_net >= 0 else theme["down"], anchor="e",
             font=("Microsoft JhengHei UI", 9, "bold"),
         )
         if not rows:
             canvas.create_text(
-                width / 2, height / 2, text="正在載入法人資料...",
+                width / 2, height / 2, text=self.institution_date_text.get(),
                 fill=theme["muted"], font=("Microsoft JhengHei UI", 10),
             )
             return

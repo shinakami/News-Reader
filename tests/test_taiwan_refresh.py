@@ -8,12 +8,38 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from news_reader.stock_dynamic import (
-    StockDynamicApp, fetch_all_etf_quotes, fetch_etf_profile_map, row_from_openapi,
+    StockDynamicApp, fetch_all_etf_quotes, fetch_etf_profile_map, row_from_openapi, yahoo_etf_sizes,
 )
 from news_reader.stock_monitor import YAHOO_INDICES, fetch_market_data
 
 
 class TaiwanRefreshTests(unittest.TestCase):
+    def test_yahoo_ranking_uses_only_listed_etfs_and_not_turnover(self):
+        page = '''"main-0-EtfRanking":{"list":[
+            {"symbol":"0050.TW","yield":undefined,"totalAssets":"25,829.70","turnover":"100"},
+            {"symbol":"00999.TWO","totalAssets":"100"},
+            {"symbol":"00400A.TW","totalAssets":"--"}]}'''
+        self.assertEqual(yahoo_etf_sizes(page), {"0050": {"totalAv": "25829.7"}})
+
+    def test_first_ranking_does_not_wait_for_slow_quote_batch(self):
+        ranked = Event()
+        snapshots = []
+        def publish(rows):
+            snapshots.append([row.code for row in rows])
+            ranked.set()
+        def slow_quotes(*_):
+            if not ranked.wait(2):
+                raise AssertionError("ranking blocked by quotes")
+            return {"msgArray": []}
+        with patch("news_reader.stock_dynamic.fetch_etf_profile_map", return_value={
+                "0056": {"totalAv": "200"}, "0050": {"totalAv": "50"}}), patch(
+                "news_reader.stock_dynamic.fetch_etf_list", return_value=[
+                    {"Code": "0050"}, {"Code": "0056"}, {"Code": "00400A"}]), patch(
+                "news_reader.stock_dynamic.fetch_twse_json", side_effect=slow_quotes):
+            final = fetch_all_etf_quotes(5, 0, True, on_ranked=publish)
+        self.assertEqual(snapshots, [["0056", "0050", "00400A"]])
+        self.assertEqual(snapshots[0], [row.code for row in final])
+
     def test_profile_endpoint_fallback(self):
         row = {"stockNo": "0050", "totalAv": "25,828"}
         with patch("news_reader.stock_dynamic.fetch_json", side_effect=[
