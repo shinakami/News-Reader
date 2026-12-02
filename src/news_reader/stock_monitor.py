@@ -288,19 +288,23 @@ def fetch_twse_json(symbols: str, timeout: int, verify_ssl: bool, retries: int) 
             ) as response:
                 payload = response.read().decode("utf-8-sig")
             return json.loads(payload.strip())
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if 400 <= exc.code < 500:
+                break
         except urllib.error.URLError as exc:
             if verify_ssl and "CERTIFICATE_VERIFY_FAILED" in str(exc):
-                return fetch_twse_json(symbols, timeout, verify_ssl=False, retries=retries)
+                raise RuntimeError("TWSE SSL 憑證驗證失敗") from exc
             last_error = exc
         except (ConnectionError, TimeoutError, http.client.RemoteDisconnected) as exc:
             last_error = exc
-        except json.JSONDecodeError:
-            raise
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            last_error = exc
 
         if attempt < attempts - 1:
             time.sleep(0.5 * (attempt + 1))
 
-    raise RuntimeError(f"TWSE API 連線失敗，已重試 {retries} 次：{last_error}")
+    raise RuntimeError(f"TWSE API 請求失敗：{last_error}")
 
 
 def fetch_yahoo_chart(symbol: str, timeout: int, retries: int) -> dict:

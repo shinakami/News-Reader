@@ -33,6 +33,8 @@ from PIL import Image, ImageColor, ImageOps, ImageTk
 from news_reader.cli_types import positive_int
 from news_reader.market_ai import MarketAiWindow
 from news_reader.display import display_scale, fit_window
+from news_reader.etf_sizes import Size, SizeCache, profile_size
+from news_reader.api_cache import shared_report
 from news_reader.background_media import MediaPlayer, on_background
 from news_reader.vix_panel import VixPanel, daily_history
 from news_reader.yahoo_tw import fetch_yahoo_tw_chart_items, YAHOO_TW_CHART_URL
@@ -1114,6 +1116,7 @@ class EtfMarketRow:
     market_time: str
     source: str
     market_value: float | None = None
+    size_date: str = ""
     listing_date: str = ""
     index_name: str = ""
     issuer: str = ""
@@ -1311,6 +1314,7 @@ def advance_share(up: int, flat: int, down: int) -> str:
     return f"{up / total:.1%}" if total else "--"
 
 
+@shared_report(300)
 def fetch_institution_trades(timeout: int, verify_ssl: bool) -> InstitutionSnapshot:
     try:
         return fetch_twse_institutions(timeout, verify_ssl)
@@ -1438,6 +1442,7 @@ def fetch_dashboard_breadth(timeout: int, verify_ssl: bool) -> MarketBreadth:
     return fetch_market_breadth(timeout, verify_ssl)
 
 
+@shared_report(60)
 def fetch_market_breadth(timeout: int, verify_ssl: bool) -> MarketBreadth:
     twse_payload = fetch_json(TWSE_BREADTH_URL, timeout, verify_ssl)
     tpex_payload = fetch_json(TPEX_BREADTH_URL, timeout, verify_ssl)
@@ -1509,6 +1514,7 @@ def fetch_market_breadth(timeout: int, verify_ssl: bool) -> MarketBreadth:
     )
 
 
+@shared_report(300)
 def fetch_etf_list(timeout: int, verify_ssl: bool) -> list[dict[str, str]]:
     request = urllib.request.Request(ETF_LIST_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(
@@ -1549,6 +1555,7 @@ def yahoo_etf_sizes(page: str) -> dict[str, dict[str, str]]:
     return profiles
 
 
+@shared_report(600)
 def fetch_etf_profile_map(timeout: int, verify_ssl: bool) -> dict[str, dict[str, str]]:
     for url in ETF_PRODUCTS_URLS:
         try:
@@ -1769,6 +1776,13 @@ class StockDynamicApp:
         self.tw_api_time = ""
         self.index_previous_close: dict[str, float | None] = {}
         self.etf_rows: dict[str, EtfMarketRow] = {}
+        self.size_cache = SizeCache() if include_etfs else None
+        self.size_retry = {}
+        self.size_backoff_until = 0
+        self.size_worker_active = False
+        self.size_stop = threading.Event()
+        self.size_before_batch = {}
+        self.size_queue = []
         self.tw_stock_symbols = dict(DEFAULT_TAIWAN_STOCKS)
         self.tw_stock_rows: dict[str, SecurityQuote] = {}
         self.active_page = "taiwan"
@@ -1839,6 +1853,9 @@ class StockDynamicApp:
         self.apply_theme()
         self.root.bind("<Configure>", self.on_root_resize)
         self.root.bind("<MouseWheel>", self.on_page_mousewheel, add="+")
+        if self.size_cache and self.size_cache.catalog:
+            self.update_etfs([replace(row_from_openapi({"Code": c, "Name": name}), source="規模快取")
+                              for c, name in self.size_cache.catalog.items()])
         self.refresh()
         self.root.after(50, self.process_results)
 
@@ -2072,7 +2089,7 @@ class StockDynamicApp:
             style="CardTitle.TLabel",
             font=("Microsoft JhengHei UI", 13, "bold"),
         ).pack(anchor="w")
-        columns = ("code", "name", "market_value", "price", "change", "percent", "volume", "time", "source")
+        columns = ("code", "name", "market_value", "price", "change", "percent", "volume", "source")
         table_frame = ttk.Frame(self.etf_panel, style="Card.TFrame")
         table_frame.pack(fill="both", expand=True, pady=(8, 0))
         self.etf_tree = ttk.Treeview(
@@ -2094,7 +2111,6 @@ class StockDynamicApp:
             "change": "漲跌",
             "percent": "%",
             "volume": "量",
-            "time": "時間",
             "source": "來源",
         }
         widths = {
@@ -2105,7 +2121,6 @@ class StockDynamicApp:
             "change": 80,
             "percent": 70,
             "volume": 95,
-            "time": 74,
             "source": 90,
         }
         for column in columns:
@@ -3526,7 +3541,7 @@ class StockDynamicApp:
                 fetch_institution_trades, self.timeout, self.verify_ssl
             )
             breadth_future = executor.submit(
-                fetch_market_breadth, self.timeout, self.verify_ssl
+                fetch_dashboard_breadth, self.timeout, self.verify_ssl
             )
             futures_future = executor.submit(
                 fetch_yahoo_tw_futures,
@@ -3782,6 +3797,7 @@ class StockDynamicApp:
 
     def close(self) -> None:
         self.closed = True
+        self.size_stop.set()
         if self.resize_chart_job is not None:
             self.root.after_cancel(self.resize_chart_job)
         self.stop_background_playback()
@@ -3849,9 +3865,7 @@ class StockDynamicApp:
             "個股": (fetch_taiwan_security_quotes, (dict(self.tw_stock_symbols), self.timeout, self.retries)),
         }
         if self.include_etfs:
-            preview = None if self.etf_rows else lambda rows: self.result_queue.put(("etf_preview", rows))
-            ranked = (lambda rows: self.result_queue.put(("etf_ranked", rows))) if preview else None
-            jobs["ETF"] = (fetch_all_etf_quotes, (self.timeout, self.retries, self.verify_ssl, preview, ranked))
+            jobs["ETF"] = (fetch_all_etf_quotes, (self.timeout, self.retries, self.verify_ssl))
         mode = chart_mode_for_market_time(self.tw_api_time)
         key = (datetime.now().date(), mode)
         if self.tw_history_key != key or time.monotonic() - self.tw_history_updated >= 300:
@@ -3914,7 +3928,9 @@ class StockDynamicApp:
             if good:
                 self.update_taiwan_stocks({**self.tw_stock_rows, **good})
         elif error is None and section == "ETF":
-            rows = dict(self.etf_rows)
+            self.size_cache.set_catalog({r.code: r.name for r in data})
+            universe = {r.code for r in data}
+            rows = {c: r for c, r in self.etf_rows.items() if c in universe and r.source != "規模快取"}
             seen = set()
             for row in data:
                 old = rows.get(row.code)
@@ -3934,6 +3950,7 @@ class StockDynamicApp:
             partial |= not seen or bool(rows.keys() - seen)
             if rows:
                 self.update_etfs(sorted(rows.values(), key=etf_size_order))
+                self.start_size_backfill()
         elif error is None and section == "K 線":
             key, histories = data
             partial = not all(histories.values())
@@ -4081,13 +4098,25 @@ class StockDynamicApp:
         try:
             while time.monotonic() < deadline:
                 kind, payload = self.result_queue.get_nowait()
-                if kind == "etf_ranked":
-                    self.update_etfs(payload)
-                    continue
-                if kind == "etf_preview":
-                    for row in payload:
-                        if row.price is not None:
-                            self.paint_etf_row(row)
+                if kind == "etf_sizes":
+                    self.size_worker_active = False
+                    results, limited = payload
+                    if limited:
+                        self.size_backoff_until = time.monotonic() + 1800
+                    for code, entry in results:
+                        self.size_before_batch.setdefault(code, self.size_cache.items.get(code))
+                        self.size_cache.put(code, entry)
+                    try:
+                        self.size_cache.save()
+                    except OSError:
+                        pass  # Final table refresh retries and reports a write error.
+                    if self.size_queue and not limited:
+                        self.start_size_backfill()
+                    else:
+                        self.size_queue.clear()
+                    if not self.size_worker_active and self.size_before_batch:
+                        self.size_before_batch.clear()
+                        self.update_etfs(list(self.etf_rows.values()))
                     continue
                 if kind == "us_section":
                     self.apply_us_section(*payload)
@@ -4379,18 +4408,76 @@ class StockDynamicApp:
             theme_getter=lambda: self.theme,
         )
 
-    def update_etfs(self, etfs: list[EtfMarketRow] | None) -> None:
-        known = sum(row.market_value is not None for row in etfs or [])
-        self.etf_heading.set(f"台灣上市 ETF｜依規模遞減（{known}/{len(etfs)} 檔有資料）"
-                             if known else "台灣上市 ETF｜暫無資產規模，依代號排列")
-        trim_quote_rows(self.etf_tree, (etf.code for etf in etfs or []))
-        self.etf_rows.clear()
-        if not etfs:
+    def cached_size_row(self, row):
+        entry = self.size_before_batch.get(row.code, self.size_cache.items.get(row.code))
+        return replace(row, market_value=entry.value, size_date=entry.day) if entry else row
+
+    def start_size_backfill(self):
+        if self.closed or self.size_worker_active or time.monotonic() < self.size_backoff_until:
             return
-        for position, etf in enumerate(etfs):
-            self.paint_etf_row(etf)
-            if self.etf_tree.index(etf.code) != position:
+        today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        now = time.monotonic()
+        if not self.size_queue:
+            candidates = []
+            for code in self.etf_rows:
+                entry = self.size_cache.items.get(code)
+                if (not entry or not entry.day or entry.checked != today) and self.size_retry.get(code, 0) <= now:
+                    candidates.append((entry is not None, code))
+            self.size_queue = [c for _, c in sorted(candidates)]
+        codes = self.size_queue[:4]
+        del self.size_queue[:4]
+        if not codes:
+            return
+        self.size_worker_active = True
+        self.size_retry.update({c: now + 1800 for c in codes})
+
+        def worker():
+            results = []
+            limited = False
+            try:
+                for code in codes:
+                    if self.size_stop.wait(0.35):
+                        break
+                    try:
+                        req = urllib.request.Request(f"https://tw.stock.yahoo.com/quote/{code}.TW/profile",
+                                                     headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(req, timeout=self.timeout, context=make_context(self.verify_ssl)) as r:
+                            entry = profile_size(code, r.read().decode("utf-8"), today)
+                        results.append((code, entry))
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 429:
+                            limited = True
+                            break
+                    except (OSError, HTTPException, KeyError, ValueError, TypeError, AttributeError):
+                        continue
+            finally:
+                self.result_queue.put(("etf_sizes", (results, limited)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_etfs(self, etfs: list[EtfMarketRow] | None) -> None:
+        today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        for row in etfs or []:
+            if row.market_value is not None and not row.size_date:
+                self.size_cache.put(row.code, Size(row.market_value, "", today, row.name))
+        etfs = sorted((self.cached_size_row(r) for r in etfs or []), key=etf_size_order)
+        try:
+            self.size_cache.save()
+            note = ""
+        except OSError:
+            note = "｜快取未寫入"
+        known = sum(row.market_value is not None for row in etfs or [])
+        self.etf_heading.set(f"台灣上市 ETF｜依規模遞減（{known}/{len(etfs)} 檔有資料）{note}"
+                             if known else "台灣上市 ETF｜暫無資產規模，依代號排列")
+        previous = self.etf_rows.copy()
+        order = tuple(row.code for row in etfs)
+        trim_quote_rows(self.etf_tree, order)
+        for etf in etfs:
+            if previous.get(etf.code) != etf:
+                self.paint_etf_row(etf)
+        if self.etf_tree.get_children() != order:
+            for position, etf in enumerate(etfs):
                 self.etf_tree.move(etf.code, "", position)
+        self.etf_rows = {row.code: row for row in etfs}
 
     def paint_etf_row(self, etf):
         self.etf_rows[etf.code] = etf
@@ -4404,7 +4491,6 @@ class StockDynamicApp:
                     fmt_signed(etf.change),
                     format_percent_with_limit(etf.change_percent, etf.limit_status),
                     fmt_number(etf.volume, 0),
-                    etf.market_time,
                     etf.source,
                 ),
                 tag=movement_tag(etf.change),
@@ -5919,8 +6005,10 @@ class EtfDetailWindow:
         desired_mode: str | None = None,
     ) -> None:
         theme = self.theme_getter()
-        if quote.market_value is None:
-            quote = replace(quote, market_value=getattr(self, "last_market_value", None))
+        previous_date = getattr(self, "last_size_date", "")
+        if quote.market_value is None or previous_date > quote.size_date:
+            quote = replace(quote, market_value=getattr(self, "last_market_value", None), size_date=previous_date)
+        self.last_size_date = quote.size_date
         self.last_market_value = quote.market_value
         self.previous_close = quote.previous_close
         if candles is not None:
@@ -5940,7 +6028,7 @@ class EtfDetailWindow:
         )
         self.change_label.configure(fg=theme.get(movement_tag(quote.change), theme["muted"]))
         self.source_text.set(
-            f"來源：{quote.source}｜時間：{quote.market_time}｜{self.candle_grain}"
+            f"來源：{quote.source}｜{self.candle_grain}"
         )
         self.detail_text.set(
             "｜".join(

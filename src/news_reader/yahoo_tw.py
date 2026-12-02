@@ -5,9 +5,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.client import HTTPException
 from typing import Sequence
 
 YAHOO_TW_CHART_URL = "https://tw.stock.yahoo.com/_td-stock/api/resource/FinanceChartService.ApacLibraCharts"
+
+
+class InvalidSymbolBatch(RuntimeError):
+    """Only symbol-specific errors warrant bisecting a request."""
 
 
 def fetch_yahoo_tw_chart_items(
@@ -67,8 +72,10 @@ def fetch_yahoo_tw_chart_items(
             except urllib.error.HTTPError as exc:
                 last_error = exc
                 if exc.code in {400, 404}:
+                    raise InvalidSymbolBatch(str(exc)) from exc
+                if exc.code in {401, 403, 429}:
                     break
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, HTTPException, json.JSONDecodeError) as exc:
                 last_error = exc
             if attempt < attempts - 1:
                 time.sleep(0.3 * (attempt + 1))
@@ -77,7 +84,7 @@ def fetch_yahoo_tw_chart_items(
     def fetch_resilient_chunk(chunk: list[str]) -> list[dict]:
         try:
             return fetch_chunk(chunk)
-        except RuntimeError:
+        except InvalidSymbolBatch:
             if len(chunk) <= 1:
                 return []
             middle = len(chunk) // 2
@@ -85,6 +92,8 @@ def fetch_yahoo_tw_chart_items(
                 *fetch_resilient_chunk(chunk[:middle]),
                 *fetch_resilient_chunk(chunk[middle:]),
             ]
+        except RuntimeError:
+            return []
 
     items: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as executor:
