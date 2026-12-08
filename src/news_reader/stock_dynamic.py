@@ -35,6 +35,7 @@ from news_reader.market_ai import MarketAiWindow
 from news_reader.display import display_scale, fit_window
 from news_reader.etf_sizes import Size, SizeCache, profile_size
 from news_reader.api_cache import shared_report
+from news_reader.margin import bind_margin_inspector, listed_margin_history, draw_margin
 from news_reader.background_media import MediaPlayer, on_background
 from news_reader.vix_panel import VixPanel, daily_history
 from news_reader.yahoo_tw import fetch_yahoo_tw_chart_items, YAHOO_TW_CHART_URL
@@ -5030,6 +5031,12 @@ class TaiwanFuturesWindow:
         )
 
 
+@shared_report(900)
+def fetch_margin_history(timeout, verify_ssl):
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    return listed_margin_history(today, lambda url: fetch_json(url, timeout, verify_ssl))
+
+
 class MarketOverviewWindow:
     def __init__(
         self,
@@ -5050,6 +5057,8 @@ class MarketOverviewWindow:
         self.section_status = {}
         self.breadth: MarketBreadth | None = None
         self.institutions: InstitutionSnapshot | None = None
+        self.margin_rows = []
+        self.margin_text = tk.StringVar(master=parent, value="正在載入收盤後日報…")
 
         self.window = tk.Toplevel(parent)
         self.window.title("市場籌碼 Dashboard｜上市、上櫃與三大法人")
@@ -5151,6 +5160,18 @@ class MarketOverviewWindow:
                 font=("Microsoft JhengHei UI", 8),
             ).pack(anchor="w")
             self.kpi_frame.columnconfigure(index, weight=1, uniform="market_kpi")
+
+        margin_panel = ttk.Frame(self.frame, style="Card.TFrame", padding=12)
+        margin_panel.pack(fill="x", pady=(0, 10))
+        ttk.Label(margin_panel, text="上市融資餘額｜近 60 個交易日（億元）",
+                  style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(margin_panel, textvariable=self.margin_text, style="Muted.TLabel",
+                  wraplength=500).pack(anchor="w")
+        self.margin_canvas = tk.Canvas(margin_panel, height=140, highlightthickness=0,
+                                       bg=self.theme_getter()["surface"])
+        self.margin_canvas.pack(fill="x")
+        bind_margin_inspector(self.margin_canvas, self.theme_getter)
+        self.margin_canvas.bind("<Configure>", lambda _: draw_margin(self.margin_canvas, self.margin_rows, self.theme_getter()))
 
         self.dashboard_pane = tk.PanedWindow(
             self.frame,
@@ -5401,7 +5422,7 @@ class MarketOverviewWindow:
         self.window.destroy()
 
     def refresh(self) -> None:
-        for section in ("市場漲跌", "三大法人"):
+        for section in ("市場漲跌", "三大法人", "上市融資"):
             self.refresh_section(section)
 
     def refresh_section(self, section):
@@ -5419,7 +5440,8 @@ class MarketOverviewWindow:
         self.status_text.set("｜".join(f"{k}：{v}" for k, v in self.section_status.items()))
 
     def fetch_worker(self, section) -> None:
-        fetch = fetch_dashboard_breadth if section == "市場漲跌" else fetch_institution_trades
+        fetch = {"市場漲跌": fetch_dashboard_breadth, "三大法人": fetch_institution_trades,
+                 "上市融資": fetch_margin_history}[section]
         try:
             self.queue.put((section, fetch(self.timeout, self.verify_ssl), None))
         except Exception as exc:
@@ -5432,6 +5454,8 @@ class MarketOverviewWindow:
                 self.pending_sections.discard(section)
                 if error is not None:
                     message = f"更新失敗：{error}"
+                    if section == "上市融資" and not self.margin_rows:
+                        self.margin_text.set("融資日報暫無資料，將自動重試")
                     if section == "三大法人":
                         previous = (f"保留 {self.format_date(self.institutions.market_date)} {self.institutions.source} 收盤資料"
                                     if self.institutions else "暫無資料")
@@ -5450,6 +5474,13 @@ class MarketOverviewWindow:
                 else:
                     if section == "市場漲跌":
                         self.update_breadth(payload)
+                    elif section == "上市融資":
+                        days = {r[0]: r for r in (*self.margin_rows, *payload)}
+                        self.margin_rows = [days[d] for d in sorted(days)[-60:]]
+                        day, balance, change = self.margin_rows[-1]
+                        self.margin_text.set(f"{day}｜餘額 {balance / 1e8:,.2f} 億元｜較前日 {change / 1e8:+,.2f} 億元"
+                                             f"｜{len(self.margin_rows)} 筆日報｜FinMind（上市）")
+                        draw_margin(self.margin_canvas, self.margin_rows, self.theme_getter())
                     else:
                         self.update_institutions(payload)
                     message = f"已查詢 {datetime.now():%H:%M:%S}"
